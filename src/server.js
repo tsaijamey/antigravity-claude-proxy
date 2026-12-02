@@ -31,6 +31,7 @@ import { getStatus as getAgyStatus, listModels as listAgyModels } from './agy/ac
 import { routeWebSearchModel } from './format/web-search.js';
 import { formatDuration } from './utils/helpers.js';
 import { logger } from './utils/logger.js';
+import { dumpRequest, identifyClient, requestDumpConfig } from './utils/request-dump.js';
 import usageStats from './modules/usage-stats.js';
 
 // Parse fallback flag directly from command line args to avoid circular dependency
@@ -173,6 +174,18 @@ app.use((req, res, next) => {
     if (req.body === undefined) req.body = {};
     next();
 });
+
+// Request dump middleware (opt-in via REQUEST_DUMP=true).
+// Must sit after express.json() and the Express 5 empty-body guard so req.body
+// is safely parsed, and before routes so every inbound request is recorded.
+// Credentials are always redacted inside utils/request-dump.js.
+if (requestDumpConfig.enabled) {
+    logger.info(`[RequestDump] Enabled - writing to ${requestDumpConfig.file}`);
+    app.use((req, res, next) => {
+        dumpRequest(req);
+        next();
+    });
+}
 
 // API Key authentication middleware for /v1/* endpoints
 app.use('/v1', (req, res, next) => {
@@ -961,6 +974,16 @@ app.post('/v1/messages', async (req, res) => {
         // Reject unsupported output formats before making a backend request.
         if (backend === 'cloudcode') geminiOutputSchema(request);
         logger.info(`[API] Request for model: ${request.model}, stream: ${!!stream}`);
+
+        // Identify the calling client from its headers. opencode and other
+        // non-Claude-Code clients have no identity scrubbing of their own, so
+        // knowing which markers they send is the point of this log line.
+        {
+            const { client: clientTag, evidence } = identifyClient(req.headers);
+            const ua = evidence.userAgent || '(none)';
+            const opencodeHeaders = evidence.opencodeHeaders || [];
+            logger.info(`[Client] ${clientTag} user-agent="${ua}" opencodeHeaders=[${opencodeHeaders.join(', ')}]`);
+        }
 
         // Debug: Log message structure to diagnose tool_use/tool_result ordering
         if (logger.isDebugEnabled) {

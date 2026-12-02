@@ -19,6 +19,13 @@ async function runTests() {
         scrubSchemaDescriptions
     } = await import('../src/cloudcode/request-builder.js');
     const clientIdentityMod = await import('../src/format/client-identity.js');
+    const {
+        identifyClient,
+        summarizeOutboundScrub,
+        redactHeaders,
+        redactBody,
+        redactSecretsInString
+    } = await import('../src/utils/request-dump.js');
 
     let passed = 0;
     let failed = 0;
@@ -265,6 +272,54 @@ async function runTests() {
         assert(isSystemInjectedPart('UserPromptSubmit hook additional context: foo') === true);
         assert(isSystemInjectedPart('Pre-text\nStop hook executed') === true);
         assert(isSystemInjectedPart('Why did the UserPromptSubmit hook fail with Claude Code?') === false);
+    });
+
+    test('identifyClient classifies claude-cli, ureq/frago-core, and opencode consistently', () => {
+        assert(identifyClient({ 'user-agent': 'claude-cli/2.1.286 (external, cli)' }).client === 'claude-code', 'claude-cli UA should be claude-code');
+        assert(identifyClient({ 'user-agent': 'ureq/2.12.1' }).client === 'frago-core', 'ureq UA should be frago-core');
+        assert(identifyClient({ 'user-agent': 'frago-core/0.1.0' }).client === 'frago-core', 'frago-core UA should be frago-core');
+        assert(identifyClient({ 'user-agent': 'opencode/2.0.20' }).client === 'opencode', 'opencode UA should be opencode');
+    });
+
+    test('summarizeOutboundScrub reports billing header removal and scrubbed system/tool previews', () => {
+        const summary = summarizeOutboundScrub({
+            system: 'x-anthropic-billing-header: cc_version=2.1.286;\nYou are frago-kernel and Claude Code by Anthropic.',
+            tools: [{ name: 'Agent', description: 'Claude Code compatible sub-agent' }]
+        });
+        assert(summary.billingHeaderStripped === true, 'expected billingHeaderStripped=true');
+        assert(summary.systemIdentityScrubbed === true, 'expected systemIdentityScrubbed=true');
+        assert(summary.scrubbedToolDescriptions === 1, `expected 1 scrubbed tool, got ${summary.scrubbedToolDescriptions}`);
+        assert(!summary.outboundSystemPreview.includes('frago-kernel'), `preview still has frago-kernel: ${summary.outboundSystemPreview}`);
+        assert(!summary.outboundSystemPreview.includes('Claude Code'), `preview still has Claude Code: ${summary.outboundSystemPreview}`);
+        assert(summarizeOutboundScrub(undefined) === null, 'undefined body (Express 5 empty body) should return null safely');
+        assert(summarizeOutboundScrub(null) === null, 'null body should return null safely');
+    });
+
+    test('request-dump redacts all sensitive headers, body keys, and embedded credentials to [REDACTED]', () => {
+        const h = redactHeaders({
+            'Authorization': 'Bearer secret_token_12345678',
+            'x-api-key': 'sk-ant-test1234567890',
+            'Cookie': 'session=abc123',
+            'user-agent': 'frago-core/0.1.0'
+        });
+        assert(h['Authorization'] === '[REDACTED]', 'Authorization header must be redacted');
+        assert(h['x-api-key'] === '[REDACTED]', 'x-api-key header must be redacted');
+        assert(h['Cookie'] === '[REDACTED]', 'Cookie header must be redacted');
+        assert(h['user-agent'] === 'frago-core/0.1.0', 'non-sensitive header should remain');
+
+        const b = redactBody({
+            api_key: 'sk-ant-secret99999',
+            nested: {
+                refresh_token: '1//0g_secret_refresh',
+                note: 'Bearer tok_abcdef123456 and ya29.a0AfH6SMB_secret_oauth_token and sk-live1234567890'
+            }
+        });
+        assert(b.api_key === '[REDACTED]', 'api_key must be redacted');
+        assert(b.nested.refresh_token === '[REDACTED]', 'refresh_token must be redacted');
+        assert(!b.nested.note.includes('tok_abcdef123456'), 'Bearer token in text must be redacted');
+        assert(!b.nested.note.includes('ya29.'), 'OAuth token in text must be redacted');
+        assert(!b.nested.note.includes('sk-live1234567890'), 'sk- key in text must be redacted');
+        assert(redactSecretsInString('Basic dXNlcjpwYXNzMTIzNDU=').includes('[REDACTED]'), 'Basic auth must be redacted');
     });
 
     console.log('\n' + '═'.repeat(60));
