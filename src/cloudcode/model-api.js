@@ -17,12 +17,76 @@ import { logger } from '../utils/logger.js';
 import { throttledFetch } from '../utils/helpers.js';
 import { recordModels } from './model-registry.js';
 
+// Shorter TTL when cache was refreshed from a fallback (prod) endpoint so we
+// retry the primary (daily) endpoint promptly without hammering upstream.
+const FALLBACK_MODEL_CACHE_TTL_MS = 30 * 1000;
+
 // Model validation cache
 const modelCache = {
     validModels: new Set(),
     lastFetched: 0,
+    isFromFallback: false,
     fetchPromise: null  // Prevents concurrent fetches
 };
+
+/**
+ * Update the model validation cache while preventing fallback (prod) endpoint
+ * subsets from overwriting or shrinking an existing full model list.
+ *
+ * @param {Iterable<string>} validIds - Supported model IDs returned by upstream
+ * @param {{ isFallbackEndpoint?: boolean, now?: number }} [options]
+ */
+export function updateModelValidationCache(validIds, { isFallbackEndpoint = false, now = Date.now() } = {}) {
+    const incomingIds = Array.from(validIds);
+
+    if (isFallbackEndpoint) {
+        if (modelCache.validModels.size > 0) {
+            const beforeSize = modelCache.validModels.size;
+            for (const id of incomingIds) {
+                modelCache.validModels.add(id);
+            }
+            modelCache.isFromFallback = true;
+            modelCache.lastFetched = now;
+            logger.warn(
+                `[CloudCode] Fallback endpoint returned ${incomingIds.length} models; preserved existing cache (${beforeSize} -> ${modelCache.validModels.size} models, no shrink)`
+            );
+            return;
+        }
+
+        modelCache.validModels = new Set(incomingIds);
+        modelCache.isFromFallback = true;
+        modelCache.lastFetched = now;
+        logger.warn(
+            `[CloudCode] Model cache initialized from fallback endpoint subset (${incomingIds.length} models); will retry primary endpoint`
+        );
+        return;
+    }
+
+    modelCache.validModels = new Set(incomingIds);
+    modelCache.isFromFallback = false;
+    modelCache.lastFetched = now;
+}
+
+/**
+ * Return a read-only snapshot of model validation cache state (for diagnostics/tests).
+ */
+export function getModelValidationCacheSnapshot() {
+    return {
+        validModels: new Set(modelCache.validModels),
+        lastFetched: modelCache.lastFetched,
+        isFromFallback: modelCache.isFromFallback
+    };
+}
+
+/**
+ * Reset model validation cache state (used in unit tests).
+ */
+export function resetModelValidationCache() {
+    modelCache.validModels = new Set();
+    modelCache.lastFetched = 0;
+    modelCache.isFromFallback = false;
+    modelCache.fetchPromise = null;
+}
 
 /**
  * Check if a model is supported (Claude or Gemini, by name or backend provider)
@@ -70,7 +134,7 @@ function isDisabledPlaceholder(modelId) {
  * @returns {Promise<{object: string, data: Array<{id: string, object: string, created: number, owned_by: string, description: string}>}>} List of available models
  */
 export async function listModels(token) {
-    const data = await fetchAvailableModels(token);
+    const { data, isFallbackEndpoint } = await fetchAvailableModelsWithMeta(token);
     if (!data || !data.models) {
         return { object: 'list', data: [] };
     }
@@ -81,9 +145,11 @@ export async function listModels(token) {
     // Warm the model validation cache with every supported id, unfiltered -
     // isValidModel() (the actual request-time gate) must keep accepting an
     // id a client already has configured even if it's hidden from the
-    // listing below.
-    modelCache.validModels = new Set(supportedEntries.map(([modelId]) => modelId));
-    modelCache.lastFetched = Date.now();
+    // listing below. Guard against fallback endpoint subsets shrinking cache.
+    updateModelValidationCache(
+        supportedEntries.map(([modelId]) => modelId),
+        { isFallbackEndpoint }
+    );
 
     const modelList = supportedEntries
         .filter(([modelId]) => !isOldGemini(modelId) && !isDisabledPlaceholder(modelId))
@@ -109,7 +175,15 @@ export async function listModels(token) {
  * @param {string} [projectId] - Optional project ID for accurate quota info
  * @returns {Promise<Object>} Raw response from fetchAvailableModels API
  */
-export async function fetchAvailableModels(token, projectId = null) {
+/**
+ * Fetch available models with endpoint metadata so callers can distinguish
+ * primary (daily) responses from fallback (prod) subsets.
+ *
+ * @param {string} token - OAuth access token
+ * @param {string} [projectId] - Optional project ID for accurate quota info
+ * @returns {Promise<{data: Object, endpoint: string, isFallbackEndpoint: boolean}>}
+ */
+async function fetchAvailableModelsWithMeta(token, projectId = null) {
     const headers = {
         'Authorization': `Bearer ${token}`,
         'Content-Type': 'application/json',
@@ -119,7 +193,8 @@ export async function fetchAvailableModels(token, projectId = null) {
     // Include project ID in body for accurate quota info (per Quotio implementation)
     const body = projectId ? { project: projectId } : {};
 
-    for (const endpoint of ANTIGRAVITY_ENDPOINT_FALLBACKS) {
+    for (let i = 0; i < ANTIGRAVITY_ENDPOINT_FALLBACKS.length; i++) {
+        const endpoint = ANTIGRAVITY_ENDPOINT_FALLBACKS[i];
         try {
             const url = `${endpoint}/v1internal:fetchAvailableModels`;
             const response = await throttledFetch(url, {
@@ -141,13 +216,26 @@ export async function fetchAvailableModels(token, projectId = null) {
                 continue;
             }
 
-            return await response.json();
+            const data = await response.json();
+            return {
+                data,
+                endpoint,
+                isFallbackEndpoint: i > 0
+            };
         } catch (error) {
+            if (error.message?.startsWith('ACCOUNT_BANNED:')) {
+                throw error;
+            }
             logger.warn(`[CloudCode] fetchAvailableModels failed at ${endpoint}:`, error.message);
         }
     }
 
     throw new Error('Failed to fetch available models from all endpoints');
+}
+
+export async function fetchAvailableModels(token, projectId = null) {
+    const { data } = await fetchAvailableModelsWithMeta(token, projectId);
+    return data;
 }
 
 /**
@@ -314,11 +402,14 @@ export async function getSubscriptionTier(token) {
  * @param {string} [projectId] - Optional project ID
  * @returns {Promise<void>}
  */
-async function populateModelCache(token, projectId = null) {
+async function populateModelCache(token, projectId = null, { forceRefresh = false } = {}) {
     const now = Date.now();
+    const effectiveTtl = modelCache.isFromFallback
+        ? Math.min(MODEL_VALIDATION_CACHE_TTL_MS, FALLBACK_MODEL_CACHE_TTL_MS)
+        : MODEL_VALIDATION_CACHE_TTL_MS;
 
     // Check if cache is fresh
-    if (modelCache.validModels.size > 0 && (now - modelCache.lastFetched) < MODEL_VALIDATION_CACHE_TTL_MS) {
+    if (!forceRefresh && modelCache.validModels.size > 0 && (now - modelCache.lastFetched) < effectiveTtl) {
         return;
     }
 
@@ -331,13 +422,12 @@ async function populateModelCache(token, projectId = null) {
     // Start fetch
     modelCache.fetchPromise = (async () => {
         try {
-            const data = await fetchAvailableModels(token, projectId);
+            const { data, isFallbackEndpoint } = await fetchAvailableModelsWithMeta(token, projectId);
             if (data && data.models) {
                 recordModels(data);
                 const validIds = Object.keys(data.models).filter(modelId => isSupportedModel(modelId));
-                modelCache.validModels = new Set(validIds);
-                modelCache.lastFetched = Date.now();
-                logger.debug(`[CloudCode] Model cache populated with ${validIds.length} models`);
+                updateModelValidationCache(validIds, { isFallbackEndpoint });
+                logger.debug(`[CloudCode] Model cache populated with ${modelCache.validModels.size} models (fallback=${isFallbackEndpoint})`);
             }
         } catch (error) {
             logger.warn(`[CloudCode] Failed to populate model cache: ${error.message}`);
@@ -365,7 +455,25 @@ export async function isValidModel(modelId, token, projectId = null) {
 
         // If cache is populated, validate against it
         if (modelCache.validModels.size > 0) {
-            return modelCache.validModels.has(modelId);
+            if (modelCache.validModels.has(modelId)) {
+                return true;
+            }
+
+            // If the cache currently came from a fallback (prod) subset and a supported
+            // model misses, try refreshing once from the primary endpoint; if still on
+            // fallback, fail open rather than rejecting a valid daily-only model.
+            if (modelCache.isFromFallback && isSupportedModel(modelId)) {
+                await populateModelCache(token, projectId, { forceRefresh: true });
+                if (modelCache.validModels.has(modelId)) {
+                    return true;
+                }
+                if (modelCache.isFromFallback) {
+                    logger.warn(`[CloudCode] Allowing ${modelId} while model cache is degraded to fallback subset`);
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         // Cache empty (fetch failed) - fail open, let API validate

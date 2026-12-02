@@ -128,14 +128,26 @@ export function clearExpiredLimits(accounts) {
     let cleared = 0;
 
     for (const account of accounts) {
+        let clearedForAccount = 0;
+
         if (account.modelRateLimits) {
             for (const [modelId, limit] of Object.entries(account.modelRateLimits)) {
                 if (limit.isRateLimited && limit.resetTime <= now) {
                     limit.isRateLimited = false;
                     limit.resetTime = null;
                     cleared++;
+                    clearedForAccount++;
                     logger.success(`[AccountManager] Rate limit expired for: ${account.email} (model: ${modelId})`);
                 }
+            }
+        }
+
+        if (clearedForAccount > 0) {
+            const hasActiveModelLimit = Object.values(account.modelRateLimits || {}).some(
+                limit => limit && limit.isRateLimited && limit.resetTime > now
+            );
+            if (!hasActiveModelLimit && !account.isRateLimited) {
+                account.consecutiveFailures = 0;
             }
         }
     }
@@ -155,6 +167,7 @@ export function resetAllRateLimits(accounts) {
                 account.modelRateLimits[key] = { isRateLimited: false, resetTime: null };
             }
         }
+        account.consecutiveFailures = 0;
     }
     logger.warn('[AccountManager] Reset all rate limits for optimistic retry');
 }

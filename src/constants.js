@@ -183,8 +183,9 @@ export const BACKOFF_BY_ERROR_TYPE = {
     UNKNOWN: 60000                   // 1 minute
 };
 
-// Progressive backoff tiers for QUOTA_EXHAUSTED (60s, 5m, 30m, 2h)
-export const QUOTA_EXHAUSTED_BACKOFF_TIERS_MS = [60000, 300000, 1800000, 7200000];
+// Progressive backoff tiers for QUOTA_EXHAUSTED (60s, 5m)
+// Capped at 5 minutes (300000ms) when upstream provides no explicit reset time
+export const QUOTA_EXHAUSTED_BACKOFF_TIERS_MS = [60000, 300000];
 
 // Minimum backoff floor to prevent "Available in 0s" loops (matches opencode-antigravity-auth)
 export const MIN_BACKOFF_MS = 2000;
