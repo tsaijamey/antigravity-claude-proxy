@@ -155,6 +155,7 @@ export const MAX_ACCOUNTS = config?.maxAccounts || 10; // From config or 10
 
 // Rate limit wait thresholds
 export const MAX_WAIT_BEFORE_ERROR_MS = config?.maxWaitBeforeErrorMs || 120000; // From config or 2 minutes
+export const MAX_CUMULATIVE_WAIT_MS = config?.maxCumulativeWaitMs || 60000; // Per-request cumulative cooldown wait cap (60s)
 
 // Streaming: how long to hold response headers for the first upstream event,
 // then how often to send an SSE ping until it comes (see utils/stream-response.js)
@@ -531,6 +532,7 @@ export default {
     MAX_EMPTY_RESPONSE_RETRIES,
     MAX_ACCOUNTS,
     MAX_WAIT_BEFORE_ERROR_MS,
+    MAX_CUMULATIVE_WAIT_MS,
     RATE_LIMIT_DEDUP_WINDOW_MS,
     RATE_LIMIT_STATE_RESET_MS,
     FIRST_RETRY_DELAY_MS,

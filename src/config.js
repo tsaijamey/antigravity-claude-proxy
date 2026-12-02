@@ -43,6 +43,7 @@ const DEFAULT_CONFIG = {
     persistTokenCache: false,
     defaultCooldownMs: 10000,  // 10 seconds
     maxWaitBeforeErrorMs: 120000, // 2 minutes
+    maxCumulativeWaitMs: 60000, // 60 seconds cumulative cooldown wait cap per HTTP request (strictly < 180s client read timeout)
     maxAccounts: 10, // Maximum number of accounts allowed
     globalQuotaThreshold: 0, // 0 = disabled, 0.01-0.99 = minimum quota fraction before switching accounts
     requestThrottlingEnabled: false, // Opt-in: enable delay before Google API requests
