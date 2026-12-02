@@ -18,18 +18,38 @@
 // alongside the billing header, but the merged fix (2f6afae) only stripped the
 // header and left both names in place.
 //
-// Matching is case-sensitive on purpose, so lower-case header names
-// (x-anthropic-beta, anthropic-version) and file names (CLAUDE.md) are left
-// alone. The bare word "Claude" is deliberately NOT scrubbed: it is legitimate
-// in model self-descriptions, and requests succeed with it present once the two
-// names above are neutralized.
-const DEFAULT_IDENTITY_SCRUB = [
-    ['Nous Research', 'the assistant team'],
-    ['Hermes Agent', 'the assistant'],
-    ['Hermes', 'the assistant'],
-    ['Claude Code', 'the assistant'],
-    ['Anthropic', 'the vendor']
+// Matching uses whole-word / token boundaries (preventing accidental edits inside
+// identifiers like convertAnthropicToGoogle, AnthropicRequest, or HermesHandler,
+// and preserving HTTP header names like x-anthropic-beta / anthropic-version and
+// domains like example.claude.com). Bare "Claude" in model self-descriptions
+// ("model named Claude") and model IDs (claude-sonnet-4-6) is preserved, while
+// client/CLI references ("Claude Code", "official CLI for Claude", "Claude agents",
+// "CLAUDE.md", ".claude", "frago-kernel", "OpenCode", "Codex") are scrubbed.
+const DEFAULT_IDENTITY_SCRUB_RULES = [
+    [/\bNous Research\b/g, 'the assistant team'],
+    [/\bHermes Agent\b/g, 'the assistant'],
+    [/\bHermes\b/g, 'the assistant'],
+    [/(?<![A-Za-z0-9_-])frago-kernel(?![A-Za-z0-9_-])/g, 'the assistant'],
+    [/\bOpenCode\b/g, 'the assistant'],
+    [/\bCodex\b/g, 'the assistant'],
+    [/\bClaude\s+Code\b/gi, 'Antigravity'],
+    [/(?<![A-Za-z0-9_-])claude[-_](?:code|cli)(?![A-Za-z0-9_-])/gi, 'antigravity'],
+    [/(?<![A-Za-z0-9_-])CLAUDE\.md(?![A-Za-z0-9_-])/gi, 'ANTIGRAVITY.md'],
+    [/(^|[\s"'`(/=:])\.claude(?=[/\s"'`).,:]|$)/gi, '$1.antigravity'],
+    [/\bCLI\s+for\s+Claude\b/gi, 'CLI for Antigravity'],
+    [/\bClaude\s+CLI\b/gi, 'Antigravity CLI'],
+    [
+        /\bClaude(\s+(?:agents?|subagents?|sessions?|skills?|hooks?|desktop|app|plugins?|extensions?|prompts?|tasks?|teams?|settings|config))\b/gi,
+        'Antigravity$1'
+    ],
+    [/\b(kernel\s*=\s*["'])claude(["'])/gi, '$1antigravity$2'],
+    [/(?<![A-Za-z0-9_-])Anthropic's(?![A-Za-z0-9_-])/gi, "Google's"],
+    [/(?<![A-Za-z0-9_-])Anthropic(?![A-Za-z0-9_-])/gi, 'Google']
 ];
+
+function escapeRegExp(text) {
+    return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 function parseIdentityScrubEnv(raw) {
     if (!raw) return [];
@@ -40,25 +60,27 @@ function parseIdentityScrubEnv(raw) {
             if (idx === -1) return null;
             return [pair.slice(0, idx).trim(), pair.slice(idx + 2).trim()];
         })
-        .filter((rule) => rule && rule[0].length > 0);
+        .filter((rule) => rule && rule[0].length > 0)
+        .map(([term, replacement]) => {
+            const escaped = escapeRegExp(term);
+            const prefix = /^\w/.test(term) ? '\\b' : '';
+            const suffix = /\w$/.test(term) ? '\\b' : '';
+            return [new RegExp(`${prefix}${escaped}${suffix}`, 'g'), () => replacement];
+        });
 }
 
-function escapeRegExp(text) {
-    return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-// Terms match as whole words only, so identifiers that merely contain a term
-// (convertAnthropicToGoogle, AnthropicRequest, HermesHandler) are left alone.
+// Terms match as whole words / token boundaries only, so identifiers that merely
+// contain a term (convertAnthropicToGoogle, AnthropicRequest, HermesHandler) are left alone.
 const IDENTITY_SCRUB_RULES = [
-    ...DEFAULT_IDENTITY_SCRUB,
+    ...DEFAULT_IDENTITY_SCRUB_RULES,
     ...parseIdentityScrubEnv(process.env.ANTIGRAVITY_SCRUB_IDENTITY)
-].map(([term, replacement]) => [new RegExp(`\\b${escapeRegExp(term)}\\b`, 'g'), replacement]);
+];
 
 export function scrubClientIdentity(text) {
     if (typeof text !== 'string') return text;
     let out = text;
     for (const [pattern, replacement] of IDENTITY_SCRUB_RULES) {
-        out = out.replace(pattern, () => replacement);
+        out = out.replace(pattern, replacement);
     }
     return out;
 }

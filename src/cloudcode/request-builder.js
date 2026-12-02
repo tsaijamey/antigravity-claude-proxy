@@ -17,6 +17,77 @@ import { convertAnthropicToGoogle } from '../format/index.js';
 import { deriveSessionId } from './session-manager.js';
 import { scrubClientIdentity } from '../format/client-identity.js';
 
+export { scrubClientIdentity };
+
+const SYSTEM_INJECTED_TAG_MARKERS = [
+    '<system-reminder>',
+    '<frago-employee',
+    '</frago-employee>',
+    '<frago-prompt-file',
+    '<frago-async-callback'
+];
+
+const SYSTEM_INJECTED_HOOK_PATTERN = /^\s*(?:SessionStart|UserPromptSubmit|PreToolUse|PostToolUse|Stop)\s+hook\b/mi;
+
+export function isSystemInjectedPart(text) {
+    if (typeof text !== 'string') return false;
+    return (
+        SYSTEM_INJECTED_TAG_MARKERS.some((marker) => text.includes(marker)) ||
+        SYSTEM_INJECTED_HOOK_PATTERN.test(text)
+    );
+}
+
+/**
+ * Recursively scrub `description` strings inside a tool JSON schema without
+ * altering property names (`properties` keys) or schema structure.
+ *
+ * @param {any} schema - JSON Schema node or array of nodes
+ * @returns {any} Scrubbed schema
+ */
+export function scrubSchemaDescriptions(schema) {
+    if (!schema || typeof schema !== 'object') return schema;
+    if (Array.isArray(schema)) {
+        for (const item of schema) {
+            scrubSchemaDescriptions(item);
+        }
+        return schema;
+    }
+
+    if (typeof schema.description === 'string') {
+        schema.description = scrubClientIdentity(schema.description);
+    }
+
+    if (schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)) {
+        for (const propSchema of Object.values(schema.properties)) {
+            scrubSchemaDescriptions(propSchema);
+        }
+    }
+
+    if (schema.items && typeof schema.items === 'object') {
+        scrubSchemaDescriptions(schema.items);
+    }
+
+    for (const unionKey of ['anyOf', 'oneOf', 'allOf']) {
+        if (Array.isArray(schema[unionKey])) {
+            scrubSchemaDescriptions(schema[unionKey]);
+        }
+    }
+
+    if (schema.additionalProperties && typeof schema.additionalProperties === 'object') {
+        scrubSchemaDescriptions(schema.additionalProperties);
+    }
+
+    for (const defsKey of ['$defs', 'definitions']) {
+        if (schema[defsKey] && typeof schema[defsKey] === 'object' && !Array.isArray(schema[defsKey])) {
+            for (const defSchema of Object.values(schema[defsKey])) {
+                scrubSchemaDescriptions(defSchema);
+            }
+        }
+    }
+
+    return schema;
+}
+
 /**
  * Prepend the caller's system prompt to the conversation as a user-turn text part.
  *
@@ -78,6 +149,38 @@ export function buildCloudCodeRequest(anthropicRequest, projectId, accountEmail)
     }
     const effectiveCloakMode = isKnownCloakMode ? cloakMode : 'strip';
     const systemParts = CLOAK_PRESETS[effectiveCloakMode];
+
+    // Scrub tool descriptions and nested parameter schema descriptions so
+    // third-party agent identities in tool schemas (e.g. "Claude Code",
+    // ".claude", "CLAUDE.md", "frago-kernel", "Codex") are neutralized.
+    if (Array.isArray(googleRequest.tools)) {
+        for (const toolGroup of googleRequest.tools) {
+            if (Array.isArray(toolGroup.functionDeclarations)) {
+                for (const decl of toolGroup.functionDeclarations) {
+                    if (typeof decl.description === 'string') {
+                        decl.description = scrubClientIdentity(decl.description);
+                    }
+                    if (decl.parameters && typeof decl.parameters === 'object') {
+                        scrubSchemaDescriptions(decl.parameters);
+                    }
+                }
+            }
+        }
+    }
+
+    // Scrub hook/system-injected reminder blocks inside contents without
+    // altering ordinary user prompts or code snippets.
+    if (Array.isArray(googleRequest.contents)) {
+        for (const content of googleRequest.contents) {
+            if (Array.isArray(content.parts)) {
+                for (const part of content.parts) {
+                    if (isSystemInjectedPart(part.text)) {
+                        part.text = scrubClientIdentity(part.text);
+                    }
+                }
+            }
+        }
+    }
 
     // The caller's system prompt goes into the first user turn, not into
     // systemInstruction: cloudcode-pa classifies systemInstruction text and answers
