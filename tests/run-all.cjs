@@ -48,6 +48,7 @@ const tests = [
     { name: 'Account Quotas', file: 'test-account-quotas.cjs' },
     { name: '403 Account Rotation (Unit)', file: 'test-403-account-rotation.cjs' },
     { name: '403 Account Rotation (Integration)', file: 'test-403-integration.cjs' },
+    { name: 'Rate Limit Recovery & 429 Mapping', file: 'test-rate-limit-recovery.cjs' },
     { name: 'Model Registry & Routing', file: 'test-model-registry.cjs' },
     { name: 'Version Detection', file: 'test-version-detection.js' },
     { name: 'Usage Stats & Model Tracking', file: 'test-usage-stats.js' },

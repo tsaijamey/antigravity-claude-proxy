@@ -238,6 +238,17 @@ app.use((req, res, next) => {
 // Mount WebUI (optional web interface for account management)
 mountWebUI(app, __dirname, accountManager);
 
+function parseDurationToSeconds(durationStr) {
+    if (!durationStr || typeof durationStr !== 'string') return null;
+    const match = durationStr.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/i);
+    if (!match) return null;
+    const hours = parseInt(match[1] || '0', 10);
+    const minutes = parseInt(match[2] || '0', 10);
+    const seconds = parseInt(match[3] || '0', 10);
+    const total = hours * 3600 + minutes * 60 + seconds;
+    return total > 0 ? total : null;
+}
+
 /**
  * Parse error message to extract error type, status code, and user-friendly message
  */
@@ -245,10 +256,11 @@ export function parseError(error) {
     let errorType = 'api_error';
     let statusCode = 500;
     let errorMessage = error.message;
+    let retryAfterSeconds = null;
 
     if (error.anthropic) {
         // The agy backend says itself what the client should see.
-        return { ...error.anthropic, errorMessage };
+        return { retryAfterSeconds: null, ...error.anthropic, errorMessage };
     }
 
     if (error.message.startsWith('Network error:')) {
@@ -266,14 +278,20 @@ export function parseError(error) {
         statusCode = 401;
         errorMessage = 'Authentication failed. Make sure Antigravity is running with a valid token.';
     } else if (error.message.includes('429') || error.message.includes('RESOURCE_EXHAUSTED') || error.message.includes('QUOTA_EXHAUSTED')) {
-        errorType = 'invalid_request_error';  // Use invalid_request_error to force client to purge/stop
-        statusCode = 400;  // Use 400 to ensure client does not retry (429 and 529 trigger retries)
+        errorType = 'rate_limit_error';
+        statusCode = 429;
 
         // Try to extract the quota reset time from the error
         const resetMatch = error.message.match(/quota will reset after ([\dh\dm\ds]+)/i);
-        // Try to extract model from our error format "Rate limited on <model>" or JSON format
-        const modelMatch = error.message.match(/Rate limited on ([^.]+)\./) || error.message.match(/"model":\s*"([^"]+)"/);
+        // Try to extract model from our error format "Rate limited on <model>" (supports dotted model names) or JSON format
+        const modelMatch = error.message.match(/Rate limited on (.+?)\.(?:\s+Quota|\s|$)/i) || error.message.match(/"model":\s*"([^"]+)"/);
         const model = modelMatch ? modelMatch[1] : 'the model';
+
+        if (typeof error.retryAfterMs === 'number' && error.retryAfterMs > 0) {
+            retryAfterSeconds = Math.ceil(error.retryAfterMs / 1000);
+        } else if (resetMatch) {
+            retryAfterSeconds = parseDurationToSeconds(resetMatch[1]);
+        }
 
         if (resetMatch) {
             errorMessage = `RESOURCE_EXHAUSTED: You have exhausted your capacity on ${model}. Quota will reset after ${resetMatch[1]}.`;
@@ -294,12 +312,66 @@ export function parseError(error) {
         statusCode = 403;
     }
 
-    return { errorType, statusCode, errorMessage };
+    return { errorType, statusCode, errorMessage, retryAfterSeconds };
 }
 
-// Request logging middleware
+/**
+ * Attach standard Retry-After response header on HTTP 429 responses when a
+ * positive cooldown duration is known.
+ */
+export function applyRateLimitHeaders(res, statusCode, retryAfterSeconds, manager = accountManager, modelId = null) {
+    if (statusCode !== 429) return null;
+    let effectiveRetryAfter = retryAfterSeconds;
+    if ((!effectiveRetryAfter || effectiveRetryAfter <= 0) && modelId && manager?.isAllRateLimited?.(modelId)) {
+        const waitMs = manager.getMinWaitTimeMs(modelId);
+        if (waitMs > 0) {
+            effectiveRetryAfter = Math.ceil(waitMs / 1000);
+        }
+    }
+    if (effectiveRetryAfter > 0) {
+        res.setHeader('Retry-After', String(effectiveRetryAfter));
+        return effectiveRetryAfter;
+    }
+    return null;
+}
+
+/**
+ * Explicitly close HTTP connections on 429 and 5xx error responses so clients
+ * with connection pools do not keep and later reuse unhealthy sockets across
+ * long retry backoffs.
+ */
+export function applyConnectionCloseHeader(res, statusCode) {
+    if (statusCode === 429 || statusCode >= 500) {
+        if (!res.headersSent) {
+            res.setHeader('Connection', 'close');
+        }
+        return true;
+    }
+    return false;
+}
+
+// Request logging & error connection-close middleware
 app.use((req, res, next) => {
     const start = Date.now();
+
+    // Ensure every 429 and 5xx response carries Connection: close across all routes
+    const originalWriteHead = res.writeHead.bind(res);
+    res.writeHead = function patchedWriteHead(statusCode, ...args) {
+        const numericStatus = typeof statusCode === 'number' ? statusCode : res.statusCode;
+        if (numericStatus === 429 || numericStatus >= 500) {
+            res.setHeader('Connection', 'close');
+            const lastArg = args[args.length - 1];
+            if (lastArg && typeof lastArg === 'object' && !Array.isArray(lastArg)) {
+                for (const key of Object.keys(lastArg)) {
+                    if (key.toLowerCase() === 'connection') {
+                        delete lastArg[key];
+                    }
+                }
+                lastArg['Connection'] = 'close';
+            }
+        }
+        return originalWriteHead(statusCode, ...args);
+    };
 
     res.on('finish', () => {
         const duration = Date.now() - start;
@@ -886,12 +958,11 @@ async function resolvePoolModel(model, { tools, tool_choice }) {
         }
     }
 
-    // Optimistic Retry: If ALL accounts are rate-limited for this model, reset them to force a fresh check.
-    // If we have some available accounts, we try them first.
-    if (accountManager.isAllRateLimited(modelId)) {
-        logger.warn(`[Server] All accounts rate-limited for ${modelId}. Resetting state for optimistic retry.`);
-        accountManager.resetAllRateLimits();
-    }
+    // Clear only expired rate limits (which also resets consecutiveFailures once
+    // all cooldowns on an account expire). Do NOT optimistically wipe active
+    // unexpired cooldowns: doing so bypasses the handler's wait/429 guard and
+    // strands consecutiveFailures > 0, causing immediate 5m0s re-escalation loops.
+    accountManager.clearExpiredLimits();
 
     return modelId;
 }
@@ -905,6 +976,7 @@ async function resolvePoolModel(model, { tools, tool_choice }) {
  * POST /v1/messages
  */
 app.post('/v1/messages', async (req, res) => {
+    let modelId = null;
     try {
         // Fixed for the whole reply, so switching does not affect running ones
         const backend = getBackend();
@@ -936,7 +1008,7 @@ app.post('/v1/messages', async (req, res) => {
             requestedModel = targetModel;
         }
 
-        const modelId = backend === 'agy'
+        modelId = backend === 'agy'
             ? requestedModel
             : await resolvePoolModel(requestedModel, { tools, tool_choice });
 
@@ -1037,8 +1109,10 @@ app.post('/v1/messages', async (req, res) => {
                 // If we haven't sent headers yet, we can send a proper error status
                 if (!res.headersSent) {
                     logger.error('[API] Initial stream error:', error);
-                    const { errorType, statusCode, errorMessage } = parseError(error);
-                    
+                    const { errorType, statusCode, errorMessage, retryAfterSeconds } = parseError(error);
+                    applyRateLimitHeaders(res, statusCode, retryAfterSeconds, accountManager, modelId);
+                    applyConnectionCloseHeader(res, statusCode);
+
                     return res.status(statusCode).json({
                         type: 'error',
                         error: {
@@ -1080,7 +1154,7 @@ app.post('/v1/messages', async (req, res) => {
     } catch (error) {
         logger.error('[API] Error:', error);
 
-        let { errorType, statusCode, errorMessage } = parseError(error);
+        let { errorType, statusCode, errorMessage, retryAfterSeconds } = parseError(error);
 
         // For auth errors, try to refresh token
         if (errorType === 'authentication_error') {
@@ -1107,6 +1181,8 @@ app.post('/v1/messages', async (req, res) => {
             })}\n\n`);
             res.end();
         } else {
+            applyRateLimitHeaders(res, statusCode, retryAfterSeconds, accountManager, modelId);
+            applyConnectionCloseHeader(res, statusCode);
             res.status(statusCode).json({
                 type: 'error',
                 error: {

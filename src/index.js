@@ -64,6 +64,9 @@ if (process.env.HOST) {
 const HOME_DIR = os.homedir();
 const CONFIG_DIR = path.join(HOME_DIR, '.antigravity-claude-proxy');
 
+const HTTP_KEEP_ALIVE_TIMEOUT_MS = 125000;
+const HTTP_HEADERS_TIMEOUT_MS = HTTP_KEEP_ALIVE_TIMEOUT_MS + 5000;
+
 // Express 5 calls this callback with the error when listen fails (e.g. port in use),
 // so handle that here instead of crashing on a null server.address() (#409).
 const server = app.listen(PORT, HOST, (err) => {
@@ -179,6 +182,7 @@ ${environmentSection}
   `);
 
     logger.success(`Server started successfully on port ${PORT}`);
+    logger.info(`[Startup] HTTP timeouts configured: keepAliveTimeout=${server.keepAliveTimeout}ms, headersTimeout=${server.headersTimeout}ms`);
     if (!['127.0.0.1', 'localhost', '::1'].includes(HOST) && !config.webuiPassword) {
         logger.warn('[Security] No WebUI password set: the WebUI only answers this machine. Set WEBUI_PASSWORD to use it from other devices. The /v1 API is not affected.');
     }
@@ -186,6 +190,12 @@ ${environmentSection}
         logger.warn('Running in DEVELOPER mode - verbose logs enabled');
     }
 });
+
+// Keep idle HTTP connections alive longer than client retry backoff windows (e.g. 90s)
+// so pooled keep-alive sockets are not closed after 5s and reset on reuse.
+// Node.js requires headersTimeout > keepAliveTimeout to avoid premature header timeouts.
+server.keepAliveTimeout = HTTP_KEEP_ALIVE_TIMEOUT_MS;
+server.headersTimeout = HTTP_HEADERS_TIMEOUT_MS;
 
 // Graceful shutdown
 const shutdown = () => {
